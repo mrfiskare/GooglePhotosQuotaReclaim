@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { listFavoriteItems, favoritePhotos } from '../lib/rpc.mjs';
+import { listFavoriteItems, favoritePhotos, scanQuotaInfo, enumerateAll } from '../lib/rpc.mjs';
 import { snapshotFavorites } from '../lib/favorites.mjs';
 import { needsRecovery } from '../lib/batch.mjs';
 import { manifestStats } from '../lib/manifest.mjs';
@@ -59,6 +59,45 @@ test('failed or incomplete favorite lookup never converts unknown or true select
   const item = { mediaKey: 'plain' };
   await snapshotFavorites(browser([[]]), tokens, [item]);
   assert.equal(item.isFavorite, false);
+});
+
+test('favorites lookup retries a missing response at the same page without dropping earlier favorites', async () => {
+  const cdp = browser([
+    [[row('a', 'dedup-a')], 'next'], '', new Error('Failed to fetch'), [[row('b', 'dedup-b')], null],
+  ]);
+  const items = [{ mediaKey: 'a' }, { mediaKey: 'b' }];
+  await snapshotFavorites(cdp, tokens, items);
+  assert.deepEqual(cdp.requests.map(r => r.data[2]), [null, 'next', 'next', 'next']);
+  assert.deepEqual(items.map(i => i.isFavorite), [true, true]);
+});
+
+test('bulk discovery rechecks omitted IDs, falls back to detail, and counts unknown quota', async () => {
+  const detail = (name, quota) => Object.assign(Array(35).fill(null), { 3: name, 9: 10, 34: [quota, 10, 2] });
+  const requests = [];
+  const cdp = { async evaluate(expression) {
+    if (expression.includes('fDcn4b')) {
+      assert.match(expression, /"fallback","unknown"/);
+      const info = ['fallback', null, 'fallback.jpg'];
+      info[30] = [1];
+      const unknown = ['unknown'];
+      return [info, unknown];
+    }
+    assert.match(expression, /EWgK9e/);
+    requests.push(expression);
+    const rows = requests.length === 1 ? [['charged', detail('charged.jpg', 1)], ['other', detail('other.jpg', 1)]] : [['free', detail('free.jpg', 2)]];
+    return JSON.stringify([['wrb.fr', 'EWgK9e', JSON.stringify([[null, rows]])]]);
+  } };
+  const result = await scanQuotaInfo(cdp, tokens, ['charged', 'free', 'fallback', 'unknown']);
+  assert.equal(requests.length, 2);
+  assert.doesNotMatch(requests[1], /charged/);
+  assert.deepEqual(result.items.map(q => [q[0], q[30][0]]), [['charged', 1], ['free', 2], ['fallback', 1]]);
+  assert.equal(result.missing, 1);
+});
+
+test('media paging accepts empty archive and rejects repeated or malformed library pages', async () => {
+  assert.deepEqual(await enumerateAll(browser([[]]), tokens, { archive: true }), []);
+  await assert.rejects(enumerateAll(browser([[[], 'next'], [[], 'next']]), tokens), /Repeated/);
+  await assert.rejects(enumerateAll(browser([null]), tokens), /Invalid/);
 });
 
 test('favorite writes use replacement dedup keys and reject failed or missing response envelopes', async () => {

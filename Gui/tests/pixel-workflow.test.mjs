@@ -46,6 +46,9 @@ async function load(file, overrides = {}) {
     './batch.mjs': batch,
     ...overrides,
   };
+  mocks['../lib/rpc.mjs'].scanQuotaInfo ??= async (...args) => ({
+    items: await mocks['../lib/rpc.mjs'].batchQuotaInfo(...args), missing: 0,
+  });
   const module = new SourceTextModule(fs.readFileSync(new URL(file, import.meta.url), 'utf8'));
   await module.link(specifier => {
     const exports = mocks[specifier];
@@ -230,6 +233,30 @@ test('album retry retains the first membership and retries only the failed album
   assert.equal((await restoreAlbumsStep()).ok, true);
   assert.deepEqual(requests, ['first', 'second', 'second']);
   assert.equal(item.albumsRestored, true);
+});
+
+test('Scan & Prepare continues and keeps existing favorites when the snapshot is unavailable', async () => {
+  const manifest = [{ mediaKey: 'photo', dedupKey: 'dedup', filename: 'photo.jpg', consumesQuota: true, isFavorite: true }];
+  const warnings = [];
+  let downloaded = false;
+  const { scanFullStep } = await load('../steps/scanStep.mjs', {
+    '../lib/manifest.mjs': { readManifest: () => manifest, writeManifest() {} },
+    '../lib/favorites.mjs': { snapshotFavorites: async () => { throw new Error('RPC EzkLib: empty response'); } },
+    '../lib/rpc.mjs': {
+      clearAlbumsCache() {}, getTokens: async () => ({ path: '/' }), listAllAlbums: async () => [],
+      enumerateAll: async (_, __, { archive }) => archive ? [] : [['photo', null, 0, 'dedup']],
+      enumerateAlbumCached: async () => [], callRpc: async () => [], batchQuotaInfo: async () => [],
+    },
+    '../lib/sse.mjs': { log: (msg, level) => { if (level === 'warn') warnings.push(msg); }, opStart() {}, opEnd() {} },
+    './downloadStep.mjs': { validAlbumIds: () => true, downloadMissingItems: async () => {
+      downloaded = true;
+      return { ok: true, summary: 'Download complete' };
+    } },
+  });
+  assert.equal((await scanFullStep({ downloadOriginals: true })).ok, true);
+  assert.equal(downloaded, true);
+  assert.equal(manifest[0].isFavorite, true);
+  assert.ok(warnings.some(msg => msg.includes('Trash & Push will require a fresh lookup')));
 });
 
 test('favorite lookup failure stops Trash & Push before any deletion or transfer', async () => {

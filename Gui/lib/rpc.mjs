@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 // Module-level caches — cleared on each new SSE connection (= page refresh)
 const _albumListCache = { value: null };
 const _albumContentCache = new Map(); // albumId → items[]
@@ -55,28 +57,29 @@ export async function enumerateAll(cdp, tokens, { albumId = null, mode = 1, arch
   const items = [];
   let pageToken = null;
   let page = 0;
-  let archivePath = null;
-  if (archive) {
-    const m = tokens.path.match(/^(\/u\/\d+)/);
-    archivePath = (m ? m[1] : '') + '/archive';
-  }
+  const prefix = tokens.path.match(/^\/u\/\d+/)?.[0] ?? '';
+  const seenTokens = new Set();
   do {
-    let pageItems, nextToken;
+    let payload, pageItems, nextToken;
     if (albumId) {
       // snAcKc [albumId, pageToken, null, null] → payload[1]=items, payload[2]=nextPage
-      const payload = await callRpc(cdp, 'snAcKc', [albumId, pageToken, null, null], tokens);
-      pageItems = payload?.[1] ?? [];
+      payload = await callRpc(cdp, 'snAcKc', [albumId, pageToken, null, null], tokens, { sourcePath: `${prefix}/album/${encodeURIComponent(albumId)}` });
+      pageItems = payload?.[1];
       nextToken = payload?.[2] ?? null;
     } else if (archive) {
       // archive uses source-path=/u/N/archive and payload position[5]=2
-      const payload = await callRpc(cdp, 'lcxiM', [pageToken, null, 500, null, 1, 2], tokens, { sourcePath: archivePath });
-      pageItems = payload?.[0] ?? [];
+      payload = await callRpc(cdp, 'lcxiM', [pageToken, null, 500, null, 1, 2], tokens, { sourcePath: `${prefix}/archive` });
+      pageItems = payload?.[0];
       nextToken = payload?.[1] ?? null;
     } else {
-      const payload = await callRpc(cdp, 'lcxiM', [pageToken, null, 500, null, mode, 1], tokens);
-      pageItems = payload?.[0] ?? [];
+      payload = await callRpc(cdp, 'lcxiM', [pageToken, null, 500, null, mode, 1], tokens, { sourcePath: `${prefix}/photos` });
+      pageItems = payload?.[0];
       nextToken = payload?.[1] ?? null;
     }
+    if (Array.isArray(payload) && (payload.length === 0 || (pageItems == null && (albumId || typeof nextToken === 'string')))) pageItems ??= [];
+    if (!Array.isArray(pageItems) || (nextToken != null && typeof nextToken !== 'string')) throw new Error('Invalid Google Photos media page');
+    if (nextToken && seenTokens.has(nextToken)) throw new Error('Repeated Google Photos media page token');
+    seenTokens.add(nextToken);
     page++;
     items.push(...pageItems);
     if (onPage) await onPage(page, items.length, pageItems);
@@ -86,14 +89,16 @@ export async function enumerateAll(cdp, tokens, { albumId = null, mode = 1, arch
 }
 
 export async function batchQuotaInfo(cdp, tokens, mediaKeys) {
-  const PARALLEL = 50;
+  const PARALLEL = 8;
   const results = [];
   for (let i = 0; i < mediaKeys.length; i += PARALLEL) {
-    const chunk = mediaKeys.slice(i, i + PARALLEL);
-    const items = await cdp.evaluate(`
+    let chunk = mediaKeys.slice(i, i + PARALLEL);
+    for (let attempt = 0; chunk.length && attempt < 3; attempt++) {
+      if (attempt) await delay(250 * 2 ** (attempt - 1));
+      const items = await cdp.evaluate(`
       (async () => {
         const keys = ${JSON.stringify(chunk)};
-        const prefix = (window.location.pathname.match(/^\\/u\\/\\d+/) || [''])[0];
+        const prefix = ${JSON.stringify(tokens.path.match(/^\/u\/\d+/)?.[0] ?? '')};
         const fetched = await Promise.all(keys.map(async key => {
           try {
             const wrapped = [[["fDcn4b", JSON.stringify([key]), null, "1"]]];
@@ -103,17 +108,21 @@ export async function batchQuotaInfo(cdp, tokens, mediaKeys) {
               'f.sid': ${JSON.stringify(tokens.fsid)}, bl: ${JSON.stringify(tokens.bl)}, pageId: 'none', rt: 'c',
             });
             const url = ${JSON.stringify(`https://photos.google.com${tokens.path}data/batchexecute?`)} + params;
-            const resp = await fetch(url, { method: 'POST', credentials: 'include', headers: {'content-type': 'application/x-www-form-urlencoded;charset=UTF-8'}, body });
+            const resp = await fetch(url, { method: 'POST', credentials: 'include', headers: {'content-type': 'application/x-www-form-urlencoded;charset=UTF-8'}, body, signal: AbortSignal.timeout(15000) });
+            if (!resp.ok) return null;
             const text = await resp.text();
             const line = text.split('\\n').find(l => l.includes('wrb.fr'));
             if (!line) return null;
             const payload = JSON.parse(JSON.parse(line)[0][2]);
-            return payload?.[0] ?? null;
+            return payload?.[0]?.[0] === key ? payload[0] : null;
           } catch { return null; }
         }));
         return fetched.filter(Boolean);
       })()`);
-    if (Array.isArray(items)) results.push(...items);
+      const remaining = new Set(chunk);
+      for (const info of Array.isArray(items) ? items : []) if (remaining.delete(info?.[0])) results.push(info);
+      chunk = [...remaining];
+    }
   }
   return results;
 }
@@ -122,6 +131,48 @@ export async function quotaInfo(cdp, tokens, mediaKey) {
   if (!mediaKey) return null;
   const results = await batchQuotaInfo(cdp, tokens, [mediaKey]);
   return results.find(qi => qi?.[0] === mediaKey) ?? results[0] ?? null;
+}
+
+// Discovery needs only identity, name, size, capture time and quota status. One
+// bulk RPC replaces up to 100 parallel detail requests; detail is a fallback.
+export async function scanQuotaInfo(cdp, tokens, mediaKeys) {
+  const keys = [...new Set(mediaKeys)];
+  const known = new Map();
+  const fields = Array(36).fill(null);
+  fields[24] = [];
+  fields[35] = [];
+  const prefix = tokens.path.match(/^\/u\/\d+/)?.[0] ?? '';
+  for (let start = 0; start < keys.length; start += 100) {
+    const chunk = keys.slice(start, start + 100);
+    const pending = new Set(chunk);
+    for (let attempt = 0; pending.size && attempt < 2; attempt++) {
+      if (attempt) await delay(350);
+      let payload;
+      try {
+        payload = await callRpc(cdp, 'EWgK9e', [[[[...pending].map(key => [key])], [fields]]], tokens,
+          { sourcePath: `${prefix}/photos` });
+      } catch { continue; }
+      const rows = payload?.[0]?.[1];
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        const key = row?.[0], detail = row?.[1];
+        const quota = Array.isArray(detail) ? detail.at(-1) : null;
+        if (!pending.has(key) || !Array.isArray(quota) || ![0, 1, 2].includes(quota[0]) ||
+            (quota[0] === 1 && (typeof detail[3] !== 'string' || !detail[3]))) continue;
+        const info = [key, null, detail[3], detail[6], detail[7], detail[9]];
+        info[14] = detail[18];
+        info[30] = quota;
+        known.set(key, info);
+        pending.delete(key);
+      }
+    }
+    if (pending.size) {
+      for (const info of await batchQuotaInfo(cdp, tokens, [...pending])) {
+        if ([0, 1, 2].includes(info?.[30]?.[0]) && (info[30][0] !== 1 || (typeof info[2] === 'string' && info[2]))) known.set(info[0], info);
+      }
+    }
+  }
+  return { items: keys.filter(key => known.has(key)).map(key => known.get(key)), missing: keys.filter(key => !known.has(key)).length };
 }
 
 export async function listTrashItems(cdp, tokens) {
@@ -150,8 +201,17 @@ export async function listFavoriteItems(cdp, tokens) {
   const prefix = tokens.path.match(/^(\/u\/\d+)/)?.[0] ?? '';
   let pageToken = null;
   do {
-    const result = await callRpc(cdp, 'EzkLib', ['Favorites', [[5, '8', 0, 9]], pageToken],
-      tokens, { sourcePath: `${prefix}/favorites` });
+    let result;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        result = await callRpc(cdp, 'EzkLib', ['Favorites', [[5, '8', 0, 9]], pageToken],
+          tokens, { sourcePath: `${prefix}/favorites` });
+        break;
+      } catch (err) {
+        if (attempt === 2 || !/RPC EzkLib: empty response|Failed to fetch/i.test(err.message)) throw err;
+        await delay(350 * 2 ** attempt);
+      }
+    }
     if (Array.isArray(result) && result.length === 0) break;
     if (!Array.isArray(result?.[0]) ||
         (result[1] != null && typeof result[1] !== 'string')) {

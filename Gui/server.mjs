@@ -17,5 +17,5 @@ server.listen(PORT, () => {
   console.log(`  ${url}`);
   console.log(`  Work dir: ${WORK_DIR}`);
   console.log(`  Downloads: ${DOWNLOADS_DIR}\n`);
-  openAppWindow(url);
+  if (process.env.GPHOTOS_NO_APP_WINDOW !== '1') openAppWindow(url);
 });

@@ -86,6 +86,8 @@ A file in several selected albums downloads once. Use **Stop** to finish the cur
 
 If Google Photos explicitly reports a zero-byte video original and rejects two signed download requests with an empty HTTP 400 response, Scan & Prepare lists it separately as unavailable. **Trash & Push** leaves that video in Google Photos. **Download missing** can retry it later and clears the hold only after a successful download.
 
+Scan & Prepare uses Google's bulk quota lookup, retries missing entries, and falls back to item details. If quota still can't be determined for any enumerated items, the scan reports an incomplete result. A temporary favorites lookup failure doesn't block preparation, but a fresh complete favorites lookup is required before Trash & Push.
+
 ### Automatic downloads: HEIC, RAW and Live Photos
 
 - **File names follow the actual format.** For example, JPEG bytes returned under a `.HEIC` or `.DNG` name are saved with `.jpg` without recompression. Genuine standalone HEIC files and TIFF-based RAW files with plausible extensions are preserved. Files with Pixel-specific suffixes such as `.MP`, `.MV`, `.cover`, or `.mp~2` are recognized; if their motion cannot be validated, they are saved but skipped by **Trash & Push**.

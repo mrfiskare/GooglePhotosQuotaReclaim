@@ -2,7 +2,7 @@ import { connectCdp } from '../lib/cdp.mjs';
 import { getTokens, enumerateAll } from '../lib/rpc.mjs';
 import { readManifest, writeManifest } from '../lib/manifest.mjs';
 import { DOWNLOADS_DIR } from '../lib/config.mjs';
-import { downloadOriginal, DownloadBudgetError } from '../lib/download.mjs';
+import { downloadOriginal, DownloadBudgetError, UnavailableVideoOriginalError } from '../lib/download.mjs';
 import { checkedDownloadBytes, removeAutomaticFiles } from '../lib/downloadFiles.mjs';
 import { activeBatchItems, activeBatchPlan, needsRecovery, readBatchLimits, scanFilterPlan } from '../lib/batch.mjs';
 import { hasScanFilters, readScanFilters } from '../lib/scanFilters.mjs';
@@ -52,17 +52,18 @@ export async function downloadMissingItems(cdp, tokens, manifest, albumItems, { 
     sizes.set(item, size);
     if (size > 0) {
       if (activeSet.has(item)) bytes += size;
-      seen.add(item.dedupKey || item.mediaKey);
+      if (!item.downloadHold) seen.add(item.dedupKey || item.mediaKey);
     }
   }
-  let downloaded = 0, errors = 0, deferred = 0, limited = false;
+  let downloaded = 0, errors = 0, unavailable = 0, deferred = 0, limited = false;
   log(`Checking downloads for ${candidates.length} quota-consuming items in ${albumIds?.length ? 'selected albums' : 'the library'}.`);
   for (const [index, item] of candidates.entries()) {
     if (isStopRequested()) break;
     const key = item.dedupKey || item.mediaKey;
     if (seen.has(key)) continue;
     seen.add(key);
-    const remaining = batch?.maxBytes == null ? Infinity : batch.maxBytes - bytes;
+    const replacingBytes = activeSet.has(item) ? sizes.get(item) || 0 : 0;
+    const remaining = batch?.maxBytes == null ? Infinity : batch.maxBytes - bytes + replacingBytes;
     if (remaining <= 0 || (batch?.maxItems != null && count >= batch.maxItems && !activeSet.has(item))) {
       limited = true;
       continue;
@@ -78,18 +79,26 @@ export async function downloadMissingItems(cdp, tokens, manifest, albumItems, { 
         log(`Will not fit in this batch: ${label}`, 'warn');
         continue;
       }
+      if (err instanceof UnavailableVideoOriginalError) {
+        unavailable++;
+        item.downloadHold = err.message;
+        writeManifest(manifest);
+        log(`Leaving ${label} in Google Photos: ${err.message}.`, 'warn');
+        continue;
+      }
       errors++;
       log(`Could not download ${label}: ${err.message}`, 'error');
       continue;
     }
-    const previous = item.automaticDownload && item.downloadedAs && !sizes.get(item) ? { ...item } : null;
+    const previous = item.automaticDownload && item.downloadedAs ? { ...item } : null;
     Object.assign(item, result);
+    delete item.downloadHold;
     item.downloaded = true;
     item.automaticDownload = true;
     if (batch) {
       item.downloadBatch = true;
       if (!activeSet.has(item)) count++;
-      bytes += result.downloadFiles.reduce((sum, file) => sum + file.size, 0);
+      bytes += result.downloadFiles.reduce((sum, file) => sum + file.size, 0) - replacingBytes;
     }
     writeManifest(manifest);
     if (previous) {
@@ -102,8 +111,9 @@ export async function downloadMissingItems(cdp, tokens, manifest, albumItems, { 
   }
   const stopped = isStopRequested();
   const summary = `Downloaded ${downloaded} original(s); ${errors} failed${stopped ? '; stopped' : ''}.` +
+    (unavailable ? ` ${unavailable} original(s) unavailable from Google Photos; left untouched.` : '') +
     (batch ? ` Batch: ${count} item(s), ${(bytes / 1e9).toFixed(3)} GB.${limited ? ' Batch limit reached.' : ''}${deferred ? ` ${deferred} item(s) did not fit.` : ''}` : '');
-  return { ok: !errors && !stopped, downloaded, errors, stopped, limited, deferred, summary };
+  return { ok: !errors && !stopped, downloaded, errors, unavailable, stopped, limited, deferred, summary };
 }
 
 export function validAlbumIds(ids) {

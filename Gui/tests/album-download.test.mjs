@@ -6,7 +6,7 @@ import path from 'node:path';
 import { SourceTextModule, SyntheticModule } from 'node:vm';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { downloadOriginal as downloadWithManifest, DownloadBudgetError } from '../lib/download.mjs';
+import { downloadOriginal as downloadWithManifest, DownloadBudgetError, UnavailableVideoOriginalError } from '../lib/download.mjs';
 import { checkedDownloadBytes } from '../lib/downloadFiles.mjs';
 import { motionVideoOffset } from '../lib/motionPhoto.mjs';
 import { writeMediaMetadata } from '../lib/mediaMetadata.mjs';
@@ -86,6 +86,34 @@ test('byte cap is enforced even when Google does not send Content-Length', async
   await assert.rejects(downloadOriginal(mockCdp(), { path: '/' }, { mediaKey: 'item', filename: 'clip.mp4' }, dir,
     async () => new Response(body, { headers: { 'content-type': 'video/mp4' } }), 3), DownloadBudgetError);
   assert.deepEqual(await fs.readdir(path.join(dir, 'automatic')), []);
+});
+
+test('empty Google video HTTP 400 refreshes the link and only holds an explicitly zero-size original', async t => {
+  const dir = await tempDir(t);
+  const item = { mediaKey: 'item', filename: 'clip.mp4' };
+  const headers = { 'content-type': 'text/html; charset=UTF-8', 'content-length': '0' };
+  const rejected = () => new Response(null, { status: 400, headers });
+  for (const [size, succeeds] of [[0, false], [null, false], [300, false], [0, true]]) {
+    let signed = 0, quota = 0;
+    const cdp = { ...mockCdp(), async evaluate(expression) {
+      if (expression.includes('fDcn4b')) {
+        quota++;
+        return [['item', null, 'clip.mp4', null, null, size]];
+      }
+      assert.match(expression, /pLFTfd/);
+      const link = `https://video-downloads.googleusercontent.com/download?attempt=${++signed}`;
+      return JSON.stringify([['wrb.fr', 'pLFTfd', JSON.stringify([[link]])]]);
+    } };
+    const pending = downloadWithManifest(cdp, { path: '/' }, item, dir, async link =>
+      succeeds && link.searchParams.get('attempt') === '2' ? new Response('video', { headers: { 'content-type': 'video/mp4' } }) : rejected());
+    if (succeeds) assert.equal(await fs.readFile((await pending).downloadedAs, 'utf8'), 'video');
+    else {
+      await assert.rejects(pending, err => /HTTP 400/.test(err.message) && (err instanceof UnavailableVideoOriginalError) === (size === 0));
+      assert.deepEqual(await fs.readdir(path.join(dir, 'automatic')), []);
+    }
+    assert.equal(signed, 2);
+    assert.equal(quota, succeeds ? 0 : 1);
+  }
 });
 
 test('downloaded extension follows the bytes while HEIC and TIFF-based RAW originals stay intact', async t => {
@@ -288,7 +316,7 @@ test('album download skips quota-free, out-of-scope and completed entries and re
     '../lib/config.mjs': { DOWNLOADS_DIR: '/downloads' },
     '../lib/batch.mjs': batch,
     '../lib/scanFilters.mjs': scanFilters,
-    '../lib/download.mjs': { DownloadBudgetError, downloadOriginal: async (_, __, item) => {
+    '../lib/download.mjs': { DownloadBudgetError, UnavailableVideoOriginalError, downloadOriginal: async (_, __, item) => {
       attempts.push(item.mediaKey);
       if (item.mediaKey === 'retry' && fail) throw new Error('transfer interrupted');
       return mockResult(item.mediaKey);
@@ -327,7 +355,7 @@ test('whole-library batches include the archive and keep both caps across retrie
     '../lib/manifest.mjs': { readManifest: () => manifest, writeManifest() {} },
     '../lib/batch.mjs': batch,
     '../lib/scanFilters.mjs': scanFilters,
-    '../lib/download.mjs': { DownloadBudgetError, downloadOriginal: async (_, __, item, ___, ____, remaining) => {
+    '../lib/download.mjs': { DownloadBudgetError, UnavailableVideoOriginalError, downloadOriginal: async (_, __, item, ___, ____, remaining) => {
       attempts.push([item.mediaKey, remaining]);
       if (remaining < 2) throw new DownloadBudgetError();
       return mockResult(item.mediaKey, item.mediaKey === 'photo' ? 3 : 2);
@@ -366,7 +394,7 @@ test('download retry honors saved scan membership and rejects different filters'
     '../lib/manifest.mjs': { readManifest: () => manifest, writeManifest() {} },
     '../lib/batch.mjs': batch,
     '../lib/scanFilters.mjs': scanFilters,
-    '../lib/download.mjs': { DownloadBudgetError, downloadOriginal: async (_, __, item) => {
+    '../lib/download.mjs': { DownloadBudgetError, UnavailableVideoOriginalError, downloadOriginal: async (_, __, item) => {
       attempts.push(item.mediaKey);
       return mockResult('video');
     } },

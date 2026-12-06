@@ -721,6 +721,18 @@ test('Trash & Push blocks a same-size modification to an automatic download befo
   assert.equal(manifest[0].trashedAt, undefined);
 });
 
+test('Trash & Push leaves a held original untouched even if a local file was matched later', async () => {
+  const item = { mediaKey: 'item', dedupKey: 'dedup', filename: 'clip.mp4', consumesQuota: true,
+    downloaded: true, downloadedAs: '/downloads/clip.mp4', downloadHold: 'original unavailable' };
+  const { trashReuploadStep } = await load('../steps/trashReuploadStep.mjs', {
+    '../lib/manifest.mjs': { readManifest: () => [item], writeManifest() {} },
+    '../lib/cdp.mjs': { connectCdp: async () => ({ close() {}, evaluate: async () => assert.fail('cloud deletion') }) },
+    '../lib/downloadFiles.mjs': { checkedDownloadBytes: async () => assert.fail('held file selected for preflight') },
+  });
+  assert.equal((await trashReuploadStep({ mediaKeys: ['item'] })).done, 0);
+  assert.equal(item.trashedAt, undefined);
+});
+
 test('Verify keeps a quota-free still-only replacement pending until cloud motion is confirmed', async () => {
   const item = { mediaKey: 'original', filename: 'IMG.jpg', pushedAs: 'gp-unique.MP.jpg',
     motionKind: 'jpeg-live-photo', reuploadComplete: true, trashedAt: 'now' };

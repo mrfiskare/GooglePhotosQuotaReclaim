@@ -266,6 +266,7 @@ export async function trashReuploadStep({ mediaKeys: filterKeys, saveAlbumsFirst
     const manifest = readManifest();
     const candidates = migrationItems(manifest).filter(i =>
       i.downloaded && i.downloadedAs && i.dedupKey && !i.reuploadComplete &&
+      (!i.downloadHold || i.trashedAt || i.trashAttemptedAt) &&
       (filterKeys ? filterKeys.includes(i.mediaKey) : i.consumesQuota)
     );
     // Older automatic manifests have no motion classification yet. Inspect them before

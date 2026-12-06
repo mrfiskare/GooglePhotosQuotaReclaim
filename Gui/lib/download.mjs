@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { callRpc } from './rpc.mjs';
+import { callRpc, quotaInfo } from './rpc.mjs';
 import { compatibleExtension, detectExtension, readPrefix, specialMotionExtension } from './mediaFormat.mjs';
 import { MAX_MOTION_BYTES, motionVideoOffset, prepareLivePhoto } from './motionPhoto.mjs';
 import { describeDownload } from './downloadFiles.mjs';
@@ -54,6 +54,10 @@ async function fetchMedia(cdp, url, fetchFile, signal) {
     if (response.status !== 200 || !response.body || !type ||
         !/^(?:image\/|video\/|audio\/|application\/(?:octet-stream|force-download|zip|x-zip-compressed)$)/.test(type)) {
       await response.body?.cancel();
+      if (url.hostname === 'video-downloads.googleusercontent.com' && response.status === 400 &&
+          type === 'text/html' && response.headers.get('content-length') === '0') {
+        throw new EmptyVideoDownloadError('Google Photos rejected the original video URL (HTTP 400, empty response)');
+      }
       throw new Error(`Google Photos did not return a media file (HTTP ${response.status}, ${type || 'no content type'})`);
     }
     return response;
@@ -62,12 +66,18 @@ async function fetchMedia(cdp, url, fetchFile, signal) {
 }
 
 export class DownloadBudgetError extends Error {}
+export class UnavailableVideoOriginalError extends Error {}
+class EmptyVideoDownloadError extends Error {}
 
-export async function downloadOriginal(cdp, tokens, item, downloadsDir, fetchFile = fetch, maxBytes = Infinity) {
+async function getOriginalUrl(cdp, tokens, item) {
   const prefix = tokens.path.match(/^\/u\/\d+/)?.[0] || '';
   const payload = await callRpc(cdp, 'pLFTfd', [[item.mediaKey], [1]], tokens,
     { sourcePath: `${prefix}/photo/${encodeURIComponent(item.mediaKey)}` });
-  const url = signedDownloadUrl(payload);
+  return signedDownloadUrl(payload);
+}
+
+export async function downloadOriginal(cdp, tokens, item, downloadsDir, fetchFile = fetch, maxBytes = Infinity) {
+  const url = await getOriginalUrl(cdp, tokens, item);
   const original = path.win32.basename(item.filename || '');
   const ext = path.extname(original);
   const special = specialMotionExtension.test(ext);
@@ -81,7 +91,23 @@ export async function downloadOriginal(cdp, tokens, item, downloadsDir, fetchFil
   const partial = `${stemPath}.part`;
   try {
     const signal = AbortSignal.timeout(30 * 60 * 1000);
-    const response = await fetchMedia(cdp, url, fetchFile, signal);
+    let response;
+    try { response = await fetchMedia(cdp, url, fetchFile, signal); }
+    catch (err) {
+      if (!(err instanceof EmptyVideoDownloadError) || !/\.(?:mp4|mov|m4v|qt|3g[2p]|avi|mkv|webm|mpg|mpeg|mts|m2ts|wmv)$/i.test(ext)) throw err;
+      // Refresh the signed URL once. Only hold an item when Google also explicitly
+      // reports a zero-byte original for this exact video, not a missing size field.
+      const fresh = await getOriginalUrl(cdp, tokens, item);
+      try { response = await fetchMedia(cdp, fresh, fetchFile, signal); }
+      catch (retryError) {
+        if (!(retryError instanceof EmptyVideoDownloadError)) throw retryError;
+        const info = await quotaInfo(cdp, tokens, item.mediaKey);
+        if (info?.[0] === item.mediaKey && info[5] === 0) {
+          throw new UnavailableVideoOriginalError('Google Photos reports a zero-byte original and rejected two download requests (HTTP 400)');
+        }
+        throw retryError;
+      }
+    }
     const length = response.headers.get('content-length');
     const encoding = response.headers.get('content-encoding');
     const zipType = /^application\/(?:zip|x-zip-compressed)\b/i.test(response.headers.get('content-type'));

@@ -4,6 +4,7 @@ import { readManifest, writeManifest } from '../lib/manifest.mjs';
 import { migrationItems } from '../lib/batch.mjs';
 import { log, opStart, opEnd } from '../lib/sse.mjs';
 import { verifyCloudMotion } from '../lib/download.mjs';
+import { verifyIdenticalDuplicates } from '../lib/duplicateVerification.mjs';
 
 function buildFilenameToItemMap(items) {
   const map = new Map();
@@ -61,7 +62,7 @@ export async function verifyStep() {
 
     const libraryItems = await enumerateAll(cdp, tokens, { onPage });
 
-    const hasArchived = items.some(i => i.isArchived);
+    const hasArchived = migrationItems(manifest).some(i => i.reuploadComplete && i.isArchived);
     let archiveItems = [];
     if (hasArchived) {
       log('Scanning archive for archived items...');
@@ -73,13 +74,22 @@ export async function verifyStep() {
     const allMediaKeys = allCloudItems.map(ci => ci?.[0]).filter(Boolean);
     const mediaToLcxiM = new Map(allCloudItems.filter(ci => ci?.[0]).map(ci => [ci[0], ci]));
 
+    const verified = new Set();
+    const resolveDuplicates = async () => {
+      const duplicates = await verifyIdenticalDuplicates(cdp, tokens, migrationItems(manifest), allCloudItems);
+      for (const item of duplicates) {
+        verified.add(item.mediaKey);
+        log(`Verified ${item.filename}: identical uploaded content shares a confirmed quota-free replacement.`, 'success');
+      }
+      return duplicates.length;
+    };
+    let duplicateCount = await resolveDuplicates();
     log(`Scanned ${allCloudItems.length} items. Checking quota (this takes a few minutes)...`);
 
     // batchQuotaInfo for all items — only way to get filenames (qi[2]) for matching.
     // Process in chunks with progress updates.
     const CHUNK = 500;
-    const verified = new Set();
-    for (let i = 0; i < allMediaKeys.length; i += CHUNK) {
+    for (let i = 0; verified.size < items.length && i < allMediaKeys.length; i += CHUNK) {
       const chunk = allMediaKeys.slice(i, i + CHUNK);
       const qis = await batchQuotaInfo(cdp, tokens, chunk);
       for (const qi of qis) {
@@ -118,12 +128,16 @@ export async function verifyStep() {
       if (verified.size >= items.length) break;
     }
 
+    if (verified.size < items.length) duplicateCount += await resolveDuplicates();
+    for (const item of items) {
+      if (!item.verified && !item.verifyNote) item.verifyNote = 'No confirmed cloud replacement found; check phone backup status';
+    }
     writeManifest(manifest);
     const allDone = verified.size >= items.length;
-    const summary = `Verified ${verified.size}/${items.length} items.${!allDone ? ' Run again after Pixel finishes backup.' : ''}`;
+    const summary = `Verified ${verified.size}/${items.length} items.${duplicateCount ? ` ${duplicateCount} identical duplicate(s) share verified cloud replacements.` : ''}${!allDone ? ' Check pending item notes and phone backup status.' : ''}`;
     log(summary, allDone ? 'success' : 'warn');
     opEnd('verify', allDone, summary);
-    return { ok: true, verified: verified.size };
+    return { ok: allDone, verified: verified.size, duplicates: duplicateCount };
   } catch (err) {
     log(`Verify failed: ${err.message}`, 'error');
     opEnd('verify', false, err.message);

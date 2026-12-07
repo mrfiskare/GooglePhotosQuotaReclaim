@@ -11,6 +11,7 @@ import { manifestStats } from '../lib/manifest.mjs';
 import { checkedDownloadBytes, describeDownload } from '../lib/downloadFiles.mjs';
 import * as motionPhoto from '../lib/motionPhoto.mjs';
 import * as mediaFormat from '../lib/mediaFormat.mjs';
+import * as duplicateVerification from '../lib/duplicateVerification.mjs';
 
 // Run actual operation modules with in-memory manifests and mocked external I/O.
 async function load(file, overrides = {}) {
@@ -43,6 +44,7 @@ async function load(file, overrides = {}) {
     '../lib/mediaFormat.mjs': mediaFormat,
     '../lib/downloadFiles.mjs': { checkedDownloadBytes },
     '../lib/download.mjs': { verifyCloudMotion: async () => false },
+    '../lib/duplicateVerification.mjs': duplicateVerification,
     './batch.mjs': batch,
     ...overrides,
   };
@@ -233,6 +235,54 @@ test('album retry retains the first membership and retries only the failed album
   assert.equal((await restoreAlbumsStep()).ok, true);
   assert.deepEqual(requests, ['first', 'second', 'second']);
   assert.equal(item.albumsRestored, true);
+});
+
+test('Verify resolves an identical duplicate from a fresh peer check without scanning every cloud detail', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gphotos-verify-duplicates-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'photo.jpg');
+  fs.writeFileSync(file, 'same photo');
+  const descriptor = await describeDownload(file);
+  const base = { filename: 'photo.jpg', downloadedAs: file, downloadFiles: [descriptor],
+    automaticDownload: true, reuploadComplete: true, trashedAt: 'before' };
+  const manifest = [{ ...base, mediaKey: 'old-a', pushedAs: 'first.jpg' },
+    { ...base, mediaKey: 'old-b', pushedAs: 'second.jpg', verified: true, newMediaKey: 'replacement' }];
+  const info = ['replacement', null, 'second.jpg'];
+  info[30] = [2];
+  const { verifyStep } = await load('../steps/verifyStep.mjs', {
+    '../lib/manifest.mjs': { readManifest: () => manifest, writeManifest() {} },
+    '../lib/cdp.mjs': { connectCdp: async () => ({ close() {}, evaluate: async () => [info] }) },
+    '../lib/rpc.mjs': { getTokens: async () => ({ path: '/' }),
+      enumerateAll: async () => [['replacement', null, null, 'new-dedup']],
+      batchQuotaInfo: async () => assert.fail('should not perform full detail scan'),
+    },
+  });
+  const result = await verifyStep();
+  assert.equal(result.ok, true);
+  assert.equal(result.verified, 1);
+  assert.equal(result.duplicates, 1);
+  assert.equal(manifest[0].newDedupKey, 'new-dedup');
+});
+
+test('shared replacement restores the union of original albums without dropping either manifest record', async () => {
+  const manifest = ['a', 'b'].map(id => ({ mediaKey: id, verified: true, newMediaKey: 'shared',
+    newDedupKey: 'shared-dedup', isFavorite: true,
+    albums: [{ albumId: 'common' }, { albumId: id }] }));
+  const scripts = [];
+  const { restoreAlbumsStep } = await load('../steps/albumsStep.mjs', {
+    '../lib/manifest.mjs': { readManifest: () => manifest, writeManifest() {} },
+    '../lib/cdp.mjs': { connectCdp: async () => ({ close() {}, evaluate: async expression => {
+      scripts.push(expression);
+      assert.match(expression, /const data = \[\["shared"\],/);
+      return { status: 200, ok: true };
+    } }) },
+    '../lib/rpc.mjs': { getTokens: async () => ({ path: '/' }), archivePhoto() {}, enumerateAll: async () => [],
+      favoritePhotos: async (_, __, keys) => assert.deepEqual(Array.from(keys), ['shared-dedup']) },
+  });
+  assert.equal((await restoreAlbumsStep()).ok, true);
+  assert.equal(scripts.length, 3);
+  assert.equal(manifest.length, 2);
+  assert.ok(manifest.every(i => i.albumsRestored && i.favoriteRestored && i.albums.every(a => a.restored)));
 });
 
 test('Scan & Prepare continues and keeps existing favorites when the snapshot is unavailable', async () => {

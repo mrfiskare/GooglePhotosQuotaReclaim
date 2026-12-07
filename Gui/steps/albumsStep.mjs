@@ -13,7 +13,7 @@ async function restoreItemsIntoSharedAlbum(cdp, tokens, albumId, albumItems, onB
   const sourcePath = accountPrefix + 'share/' + albumId;
   for (let i = 0; i < albumItems.length; i += RESTORE_BATCH) {
     const batch = albumItems.slice(i, i + RESTORE_BATCH);
-    const keysWrapped = batch.map(it => [[it.newMediaKey]]);
+    const keysWrapped = [...new Set(batch.map(it => it.newMediaKey))].map(key => [[key]]);
     const data = [albumId, [2, null, keysWrapped, null, null, null, [1], null, null, null, null, null, null, 0]];
     const raw = await cdp.evaluate(`
       (async () => {
@@ -44,7 +44,7 @@ async function restoreItemsIntoPersonalAlbum(cdp, tokens, albumId, albumItems, o
     const raw = await cdp.evaluate(`
       (async () => {
         const rpcId = 'E1Cajb';
-        const data = [${JSON.stringify(batch.map(it => it.newMediaKey))}, ${JSON.stringify(albumId)}];
+        const data = [${JSON.stringify([...new Set(batch.map(it => it.newMediaKey))])}, ${JSON.stringify(albumId)}];
         const wrapped = [[[rpcId, JSON.stringify(data), null, 'generic']]];
         const body = 'f.req=' + encodeURIComponent(JSON.stringify(wrapped)) + '&at=' + encodeURIComponent(${JSON.stringify(tokens.at)}) + '&';
         const params = new URLSearchParams({ rpcids: rpcId, 'source-path': ${JSON.stringify(sourcePath)}, 'f.sid': ${JSON.stringify(tokens.fsid)}, bl: ${JSON.stringify(tokens.bl)}, pageId: 'none', rt: 'c' });
@@ -142,7 +142,7 @@ export async function restoreAlbumsStep() {
       log(`Restoring ${toFavorite.length} favorite selections...`);
       for (let i = 0; i < toFavorite.length; i += RESTORE_BATCH) {
         const batch = toFavorite.slice(i, i + RESTORE_BATCH);
-        await favoritePhotos(cdp, tokens, batch.map(item => item.newDedupKey));
+        await favoritePhotos(cdp, tokens, [...new Set(batch.map(item => item.newDedupKey))]);
         for (const item of batch) {
           item.favoriteRestored = true;
           item.favoriteRestoredAt = new Date().toISOString();

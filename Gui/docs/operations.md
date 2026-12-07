@@ -113,6 +113,8 @@ All ADB operations prefer a dedicated local server port (`GPHOTOS_ADB_SERVER_POR
 
 ## opVerify()
 
+Identical automatic downloads can share a cloud replacement when Google Photos deduplicates their uploads. `lib/duplicateVerification.mjs` requires matching SHA-256/size, upload extension, date/GPS values, metadata-write outcome, favorite and archive state. It rechecks both local file sets and confirms a directly verified peer's exact pushed name and free quota on a replacement currently present outside Trash. Motion items, changed/missing files, unknown quota, and conflicting metadata are not resolved this way. The pending record retains its own original IDs, local paths and albums, but receives the peer's `newMediaKey`/current `newDedupKey`, `duplicateOf` and `verificationMethod: "identical-file"`. Restoration preserves all original album memberships and avoids repeating the same cloud key within an album/favorite request. This check never deletes local files or cloud originals.
+
 **Purpose:** Confirm that re-uploaded items are now quota-free and record their new mediaKey.
 
 **When to run:** 1–4 hours after `opTrashReupload`, once the Pixel has finished backing up.
